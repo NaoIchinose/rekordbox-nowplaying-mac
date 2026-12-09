@@ -1,1 +1,1 @@
-{"delta_url":"https://drive.google.com/uc?export=download&id=1VP5PNsXqRPBX4COKrgjYNBFK_od55W1-","full_install_required":false,"notes":"Rekordboxを終了すると、約60秒後にアプリも自動で終了するようにしました。","sha256":"80b29be97fdca01ad2ad39f59408949c582bdda954ca9dfbdca31c6f366c6c1e","version":"1.3.1"}
+{"delta_url":"https://drive.google.com/uc?export=download&id=1VUkz1PxNWPPgbSuLEzCr0nv5VbwKabQ5","full_install_required":false,"notes":"更新後の再起動を確実にしました（通常のアプリ起動方式＋起動確認付き）。Rekordbox終了時の自動終了も含みます。","sha256":"f83741b1d734c8e3af987b92007d8415338d6731a535b191edf5d391b8684f31","version":"1.3.2"}

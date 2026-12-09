@@ -174,14 +174,35 @@ def _bump_plist(version):
 
 def schedule_restart(delay_exit_sec=1.0):
     """アプリ版なら、終了後に新しい版で起動し直すヘルパーを仕掛ける。
-    呼び出し側はこの後プロセスを終了すること。"""
+    呼び出し側はこの後プロセスを終了すること。
+
+    ヘルパーは (1) 旧プロセスの応答が消えるまで待ち、(2) macOS の通常の
+    起動方法 (open) でアプリを開き、(3) サーバーの応答を確認する。
+    応答がなければランチャーの直接実行にフォールバックする。"""
     bundle = bundle_path()
     if not bundle:
         return False
     exe = os.path.join(bundle, "Contents", "MacOS", "RekordboxNowPlaying")
+    lines = [
+        "#!/bin/sh",
+        "# NOW PLAYING update relaunch helper",
+        "URL=http://127.0.0.1:8765/",
+        "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do",
+        "  /usr/bin/curl -s -o /dev/null --max-time 1 $URL || break",
+        "  sleep 1",
+        "done",
+        "sleep 1",
+        "/usr/bin/open \"%s\"" % bundle,
+        "for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do",
+        "  if /usr/bin/curl -s -o /dev/null --max-time 2 $URL; then exit 0; fi",
+        "  sleep 2",
+        "done",
+        "exec \"%s\"" % exe,
+        "",
+    ]
     script = os.path.join(tempfile.gettempdir(), "np-relaunch.sh")
     with open(script, "w", encoding="utf-8") as f:
-        f.write("#!/bin/sh\nsleep 2\nexec \"%s\"\n" % exe)
+        f.write("\n".join(lines))
     os.chmod(script, 0o755)
     log = open(os.path.join(tempfile.gettempdir(), "np-relaunch.log"), "ab")
     subprocess.Popen(["/bin/sh", script], start_new_session=True,
