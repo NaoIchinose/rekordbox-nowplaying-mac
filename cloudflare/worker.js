@@ -29,8 +29,16 @@ export class RelayState {
     }
     if (req.method === "POST") {
       const room = url.searchParams.get("room") || "main";
+      const key = "room:" + room;
+      const existing = await this.state.storage.get(key);
+      if (!existing) {
+        const stored = await this.state.storage.list({ prefix: "room:" });
+        if (stored.size >= 10) {
+          return new Response("room limit reached (max 10)", { status: 403 });
+        }
+      }
       const data = await req.json();
-      await this.state.storage.put("room:" + room, { state: data, ts: Date.now() });
+      await this.state.storage.put(key, { state: data, ts: Date.now() });
       return new Response("ok", { status: 200 });
     }
     if (url.pathname.endsWith("/rooms")) {
