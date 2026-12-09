@@ -18,6 +18,15 @@ export class RelayState {
   }
   async fetch(req) {
     const url = new URL(req.url);
+    if (url.pathname.endsWith("/clear")) {
+      const stored = await this.state.storage.list({ prefix: "room:" });
+      let n = 0;
+      for (const k of stored.keys()) {
+        await this.state.storage.delete(k);
+        n++;
+      }
+      return Response.json({ deleted: n });
+    }
     if (req.method === "POST") {
       const room = url.searchParams.get("room") || "main";
       const data = await req.json();
@@ -66,6 +75,16 @@ export default {
       const room = roomOf(url);
       if (!room) return new Response("bad room", { status: 400 });
       const res = await stub.fetch("https://do/load?room=" + encodeURIComponent(room));
+      const data = await res.json();
+      return Response.json(data, { headers: { "Cache-Control": "no-store" } });
+    }
+
+    if (url.pathname === "/admin/clear-rooms") {
+      if (req.method !== "POST") return new Response("method not allowed", { status: 405 });
+      if (!env.RELAY_TOKEN || req.headers.get("X-Token") !== env.RELAY_TOKEN) {
+        return new Response("forbidden", { status: 403 });
+      }
+      const res = await stub.fetch("https://do/clear", { method: "POST" });
       const data = await res.json();
       return Response.json(data, { headers: { "Cache-Control": "no-store" } });
     }
