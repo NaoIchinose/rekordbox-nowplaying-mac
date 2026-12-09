@@ -186,6 +186,11 @@
   body.transparent::before, body.transparent .orb { display:none; }
   body.transparent .stage { max-width:none; margin:0; padding:18px; min-height:0; justify-content:flex-end; }
   body.transparent header.top, body.transparent footer.note, body.transparent #idleCard, body.transparent #roomBar { display:none !important; }
+
+  /* cue markers on progress bar (waveform が無い時) */
+  #progressBar { position:relative; overflow:visible; }
+  .cueTick { position:absolute; top:50%; transform:translate(-50%,-50%); width:2px; height:11px; border-radius:2px; background:rgba(238,244,253,.85); pointer-events:none; }
+  .cueTick.hot { width:9px; height:9px; border-radius:50%; background:#39d98a; box-shadow:0 0 0 1.5px rgba(10,17,32,.55); }
 </style>
 </head>
 <body>
@@ -338,10 +343,32 @@
       ctx.fillRect(x, (H - h) / 2 + 3, Math.max(1, bw - 0.6), h);
     }
     if (waveCues) {
-      ctx.fillStyle = '#4fd8c8';
-      for (const t of waveCues) {
+      for (const c of waveCues) {
+        const isObj = c && typeof c === 'object';
+        const t = isObj ? c.t : c;
+        if (t === null || t === undefined || !durSec) continue;
         const x = t / durSec * W;
-        if (x >= 0 && x <= W) ctx.fillRect(x - 1, 0, 2, 7);
+        if (x < 0 || x > W) continue;
+        if (isObj && c.loop && c.loop > t) {
+          ctx.globalAlpha = 0.16;
+          ctx.fillStyle = c.c || '#7fb0e8';
+          ctx.fillRect(x, 0, Math.min(W, c.loop / durSec * W) - x, H);
+          ctx.globalAlpha = 1;
+        }
+        if (isObj && c.k === 'hot') {
+          const col = c.c || '#39d98a';
+          ctx.fillStyle = col;
+          ctx.fillRect(x - 1, 11, 2, H - 11);
+          ctx.fillRect(x - 6, 0, 12, 11);
+          ctx.fillStyle = '#0a1120';
+          ctx.font = 'bold 8px sans-serif';
+          ctx.textAlign = 'center';
+          const li = Math.min(7, Math.max(0, (c.n || 1) - 1));
+          ctx.fillText('ABCDEFGH'[li], x, 8.5);
+        } else {
+          ctx.fillStyle = 'rgba(238,244,253,.85)';
+          ctx.fillRect(x - 0.75, H - 9, 1.5, 9);
+        }
       }
     }
     ctx.fillStyle = 'rgba(255,255,255,.9)';
@@ -361,6 +388,24 @@
     }
   }
   window.addEventListener('resize', fitTitle);
+
+  function renderCueTicks(deck) {
+    const bar = el('progressBar');
+    if (!bar) return;
+    bar.querySelectorAll('.cueTick').forEach(n => n.remove());
+    if (!deck || !deck.cues || !deck.duration_sec) return;
+    for (const c of deck.cues) {
+      const isObj = c && typeof c === 'object';
+      const t = isObj ? c.t : c;
+      if (t === null || t === undefined) continue;
+      const sp = document.createElement('span');
+      const hot = isObj && c.k === 'hot';
+      sp.className = 'cueTick' + (hot ? ' hot' : '');
+      sp.style.left = (t / deck.duration_sec * 100) + '%';
+      if (hot && c.c) sp.style.background = c.c;
+      bar.appendChild(sp);
+    }
+  }
 
   function fmt(sec) {
     if (sec === null || sec === undefined || isNaN(sec)) return '--:--';
@@ -412,6 +457,7 @@
           el('title').textContent = deck.title;
           el('artist').textContent = deck.artist || '';
           fitTitle();
+          renderCueTicks(deck);
         }
         el('work').textContent = deck.work || deck.album || '';
         el('comment').textContent = deck.comment || '';

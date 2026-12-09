@@ -29,7 +29,7 @@ import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 # アプリパッケージ版では NP_HOME (データ置き場: config/マップ/キャッシュ) と

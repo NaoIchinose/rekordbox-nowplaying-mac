@@ -116,7 +116,8 @@ class DbMeta:
                         if cue.InMsec is not None:
                             cues.setdefault(cue.ContentID, []).append(
                                 (int(cue.InMsec), int(cue.Kind or 0)))
-                except Exception:
+                except Exception as e:
+                    print(f"[dbmeta] キュー索引の構築に失敗: {e}", file=sys.stderr)
                     cues = {}
                 index, by_title = {}, {}
                 for c in db.get_content():
@@ -149,6 +150,7 @@ class DbMeta:
             self._building = False
             self.available = True
         print(f"[dbmeta] master.db 索引構築完了: {len(index)} 曲")
+        print(f"[dbmeta] DBキュー索引: {sum(len(v) for v in cues.values())} 件 / {len(cues)} 曲分")
 
     # ---------- 検索 ----------
 
@@ -223,7 +225,7 @@ class DbMeta:
             return cached
         out = {
             "waveform": self._waveform(summary),
-            "cues": sorted(t / 1000.0 for t, _kind in cues)[:32] or None,
+            "cues": self._cues(summary, cues),
             "artwork_data": self._artwork_data(summary),
         }
         with self._lock:
@@ -275,6 +277,115 @@ class DbMeta:
             print(f"[dbmeta] 波形取得失敗 ({summary.get('title')}): {e}",
                   file=sys.stderr)
             return None
+
+    @staticmethod
+    def _enum_int(v, names=None):
+        try:
+            return int(v)
+        except Exception:
+            pass
+        if names and str(v) in names:
+            return names[str(v)]
+        return -1
+
+    def _cues(self, summary, db_cues):
+        """ホットキュー/メモリーキューを構造化して返す。
+        一次ソースは解析データ (ANLZ) の PCOB/PCO2 で、種別・番号・色が取れる。
+        取れない場合は master.db のキュー時刻 (種別不明) で代替する。"""
+        structured = None
+        try:
+            structured = self._cues_anlz(summary)
+        except Exception as e:
+            print(f"[dbmeta] ANLZキュー取得失敗 ({summary.get('title')}): {e}",
+                  file=sys.stderr)
+        if structured:
+            n_hot = sum(1 for c in structured if c["k"] == "hot")
+            print(f"[dbmeta] キュー {len(structured)} 件 (ホット {n_hot}) : "
+                  f"{summary.get('title')}")
+            return structured
+        if db_cues:
+            return [{"t": round(t / 1000.0, 3), "k": "cue"}
+                    for t, _kind in sorted(db_cues)][:32]
+        return None
+
+    def _cues_anlz(self, summary):
+        from pyrekordbox.anlz import AnlzFile, get_anlz_paths
+        d = self._anlz_dir(summary)
+        if not d:
+            return None
+        paths = get_anlz_paths(d)
+        pcob, pco2 = [], []
+        if paths.get("EXT"):
+            anlz = AnlzFile.parse_file(paths["EXT"])
+            if "PCO2" in anlz:
+                pco2 = anlz.getall("PCO2")
+            if "PCOB" in anlz:
+                pcob = anlz.getall("PCOB")
+        if paths.get("DAT"):
+            anlz = AnlzFile.parse_file(paths["DAT"])
+            if "PCOB" in anlz:
+                pcob = anlz.getall("PCOB")
+            if not pco2 and "PCO2" in anlz:
+                pco2 = anlz.getall("PCO2")
+        # PCO2 から色を引く (ホットは番号、メモリーは時刻で照合)
+        colors = {}
+        for tag in pco2:
+            kind = "hot" if self._enum_int(
+                tag.type, {"memory": 0, "hotcue": 1}) == 1 else "mem"
+            for e in tag.entries:
+                rgb = (int(e.color_red), int(e.color_green), int(e.color_blue))
+                if rgb == (0, 0, 0):
+                    continue
+                col = "#%02x%02x%02x" % rgb
+                if kind == "hot":
+                    colors[("hot", int(e.hot_cue))] = col
+                else:
+                    colors[("mem", int(e.time))] = col
+        out, seen = [], set()
+        for tag in pcob:
+            kind = "hot" if self._enum_int(
+                tag.cue_type, {"memory": 0, "hotcue": 1}) == 1 else "mem"
+            for e in tag.entries:
+                if self._enum_int(e.status, {"disabled": 0, "enabled": 4}) not in (-1, 4):
+                    continue
+                t_ms = int(e.time)
+                key = (kind, int(e.hot_cue) if kind == "hot" else 0, t_ms)
+                if key in seen:
+                    continue
+                seen.add(key)
+                cue = {"t": round(t_ms / 1000.0, 3), "k": kind}
+                if kind == "hot":
+                    cue["n"] = int(e.hot_cue)
+                    col = colors.get(("hot", int(e.hot_cue)))
+                else:
+                    col = colors.get(("mem", t_ms))
+                if col:
+                    cue["c"] = col
+                lt = int(e.loop_time)
+                if (self._enum_int(e.type, {"single": 1, "loop": 2}) == 2
+                        and t_ms < lt < 86_400_000):
+                    cue["loop"] = round(lt / 1000.0, 3)
+                out.append(cue)
+        if not out and pco2:
+            for tag in pco2:
+                kind = "hot" if self._enum_int(
+                    tag.type, {"memory": 0, "hotcue": 1}) == 1 else "mem"
+                for e in tag.entries:
+                    t_ms = int(e.time)
+                    cue = {"t": round(t_ms / 1000.0, 3), "k": kind}
+                    if kind == "hot":
+                        cue["n"] = int(e.hot_cue)
+                        col = colors.get(("hot", int(e.hot_cue)))
+                    else:
+                        col = colors.get(("mem", t_ms))
+                    if col:
+                        cue["c"] = col
+                    lt = int(e.loop_time)
+                    if t_ms < lt < 86_400_000:
+                        cue["loop"] = round(lt / 1000.0, 3)
+                    out.append(cue)
+        out.sort(key=lambda c: c["t"])
+        return out[:32] or None
 
     def _artwork_data(self, summary):
         try:
