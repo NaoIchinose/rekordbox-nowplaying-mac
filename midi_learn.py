@@ -27,8 +27,9 @@ import sys
 import time
 
 BASE = os.path.dirname(os.path.abspath(__file__))
-OUT = os.path.join(BASE, "midi_map.json")
-MAPS_DIR = os.path.join(BASE, "midi_maps")
+DATA = os.environ.get("NP_HOME") or BASE
+OUT = os.path.join(DATA, "midi_map.json")
+MAPS_DIR = os.path.join(DATA, "midi_maps")
 
 try:
     import mido
@@ -49,7 +50,7 @@ def choose_port(names):
     if len(names) == 1:
         return names[0]
     default = next((i for i, n in enumerate(names)
-                    if "DDJ" in n or "FLX" in n), 0)
+                    if "DDJ" in n or "FLX" in n or "XDJ" in n), 0)
     print("MIDI入力ポートが複数あります:")
     for i, n in enumerate(names):
         mark = " (Enterで選択)" if i == default else ""

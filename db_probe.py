@@ -34,11 +34,14 @@ except Exception as e:
     print("     先に pip3 install pyrekordbox を実行してください")
     ng("pyrekordbox import")
 
-from pyrekordbox import MasterDatabase
+try:
+    from pyrekordbox import MasterDatabase  # 0.5.0+
+except ImportError:
+    from pyrekordbox import Rekordbox6Database as MasterDatabase  # 0.4.x (Python 3.9)
 from pyrekordbox.config import get_config
 
 cfg = get_config("rekordbox7") or get_config("rekordbox6")
-src = (cfg or {}).get("db_path") or ""
+src = str((cfg or {}).get("db_path") or "")
 print(f"master.db パス: {src}")
 if not src or not os.path.exists(src):
     ng("master.db が見つかりません")
@@ -66,7 +69,19 @@ try:
     contents = [c for c in db.get_content() if c.Title]
     print(f"[OK] コレクション: {len(contents)} 曲 / アーティスト {len(artists)} 件")
 
-    sample = next((c for c in contents if c.AnalysisDataPath), None)
+    def _resolve_dir(ap):
+        rel = (ap or "").lstrip("/")
+        for full in (os.path.join(db_dir, "share", rel),
+                     os.path.join(db_dir, rel), ap or ""):
+            d = os.path.dirname(full)
+            if d and os.path.isdir(d):
+                return d
+        return None
+
+    sample = next((c for c in contents
+                   if c.AnalysisDataPath and _resolve_dir(c.AnalysisDataPath)), None)
+    if sample is None:
+        sample = next((c for c in contents if c.AnalysisDataPath), None)
     if sample is None:
         ng("解析済み (ANLZあり) の曲が1曲もありません")
     print(f"サンプル曲: {sample.Title} / {artists.get(sample.ArtistID)}")
@@ -78,29 +93,37 @@ try:
 
     # ジャケット
     art = sample.ImagePath or ""
-    art_path = art if os.path.isabs(art) else os.path.join(db_dir, art)
-    if art and os.path.exists(art_path):
+    art_rel = art.lstrip("/")
+    art_path = next((p for p in (os.path.join(db_dir, "share", art_rel),
+                                 os.path.join(db_dir, art_rel), art)
+                     if p and os.path.exists(p)), "")
+    if art and art_path:
         print(f"[OK] ジャケット: {art_path} ({os.path.getsize(art_path)} bytes)")
     else:
         print(f"[--] ジャケットは解決できませんでした: {art!r}")
 
     # ANLZ 波形
     from pyrekordbox.anlz import AnlzFile, get_anlz_paths
-    anlz_full = (sample.AnalysisDataPath if os.path.isabs(sample.AnalysisDataPath)
-                 else os.path.join(db_dir, sample.AnalysisDataPath.lstrip("/")))
-    paths = get_anlz_paths(os.path.dirname(anlz_full))
+
+    def _tag_types(anlz):
+        tt = getattr(anlz, "tag_types", None)
+        return tt() if callable(tt) else list(tt or [])
+    anlz_dir = _resolve_dir(sample.AnalysisDataPath)
+    if anlz_dir is None:
+        ng(f"ANLZ フォルダを解決できませんでした: {sample.AnalysisDataPath!r}")
+    paths = get_anlz_paths(anlz_dir)
     print(f"ANLZ ファイル: { {k: bool(v) for k, v in paths.items()} }")
     wave_ok = False
     if paths.get("EXT"):
         anlz = AnlzFile.parse_file(paths["EXT"])
-        print(f"  EXT タグ: {anlz.tag_types()}")
+        print(f"  EXT タグ: {_tag_types(anlz)}")
         if "PWV4" in anlz:
             heights, _c, _b = anlz.get("PWV4")
             print(f"[OK] PWV4 波形: {len(heights)} 点")
             wave_ok = True
     if paths.get("DAT"):
         anlz = AnlzFile.parse_file(paths["DAT"])
-        print(f"  DAT タグ: {anlz.tag_types()}")
+        print(f"  DAT タグ: {_tag_types(anlz)}")
         for tag in ("PWV3", "PWV2", "PWAV"):
             if tag in anlz:
                 wf, _col = anlz.get(tag)

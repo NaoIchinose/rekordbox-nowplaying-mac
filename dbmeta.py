@@ -80,11 +80,14 @@ class DbMeta:
                 self._building = False
 
     def _build(self):
-        from pyrekordbox import MasterDatabase
+        try:
+            from pyrekordbox import MasterDatabase  # 0.5.0+
+        except ImportError:
+            from pyrekordbox import Rekordbox6Database as MasterDatabase  # 0.4.x
         from pyrekordbox.config import get_config
 
         cfg = get_config("rekordbox7") or get_config("rekordbox6")
-        src = (cfg or {}).get("db_path") or ""
+        src = str((cfg or {}).get("db_path") or "")
         if not src or not os.path.exists(src):
             raise FileNotFoundError(f"master.db が見つかりません: {src!r}")
         db_dir = os.path.dirname(src)
@@ -167,6 +170,44 @@ class DbMeta:
                      if c["length"] and abs(c["length"] - duration_sec) <= 3]
             if len(close) == 1:
                 return close[0]
+        # あいまい照合: 画面読みの表記ゆれ (feat. 表記・括弧・空白の差) を
+        # DB の正確な曲へ寄せる。閾値未満は誤爆防止のため採用しない。
+        try:
+            import difflib
+
+            def _fratio(a, b):
+                r = difflib.SequenceMatcher(None, a, b).ratio()
+                if a and b and (a in b or b in a):
+                    short, long_ = (a, b) if len(a) <= len(b) else (b, a)
+                    if len(short) >= 8 and len(short) / len(long_) >= 0.4:
+                        r = max(r, 0.9)  # (feat. ...) 等の接尾辞欠けは強い一致とみなす
+                return r
+
+            nt = _norm(title)
+            best_keys, best_r = None, 0.0
+            for k in by_title:
+                r = _fratio(nt, k)
+                if r > best_r:
+                    best_r, best_keys = r, k
+            if best_keys is not None and best_r >= 0.85:
+                pool = by_title[best_keys]
+                if len(pool) == 1:
+                    return pool[0]
+                if duration_sec:
+                    close = [c for c in pool
+                             if c["length"] and abs(c["length"] - duration_sec) <= 3]
+                    if len(close) == 1:
+                        return close[0]
+                na = _norm(artist or "")
+                if na:
+                    scored = sorted(
+                        ((difflib.SequenceMatcher(None, na, _norm(c["artist"])).ratio(), c)
+                         for c in pool),
+                        key=lambda z: -z[0])
+                    if scored and scored[0][0] >= 0.8:
+                        return scored[0][1]
+        except Exception:
+            pass
         self._maybe_build()  # 新規追加曲かもしれないので鮮度を回復しておく
         return None
 
@@ -193,9 +234,13 @@ class DbMeta:
         ap = summary.get("analysis_path")
         if not ap or not self._db_dir:
             return None
-        full = ap if os.path.isabs(ap) else os.path.join(self._db_dir, ap.lstrip("/"))
-        d = os.path.dirname(full)
-        return d if os.path.isdir(d) else None
+        rel = ap.lstrip("/")
+        for full in (os.path.join(self._db_dir, "share", rel),
+                     os.path.join(self._db_dir, rel), ap):
+            d = os.path.dirname(full)
+            if os.path.isdir(d):
+                return d
+        return None
 
     def _waveform(self, summary):
         try:
@@ -236,10 +281,11 @@ class DbMeta:
             rel = summary.get("image_path")
             if not rel or not self._db_dir:
                 return None
-            candidates = [rel] if os.path.isabs(rel) else [
-                os.path.join(self._db_dir, rel),
-                os.path.join(self._db_dir, "share", rel),
-                os.path.join(self._db_dir, rel.lstrip("/")),
+            rel_l = rel.lstrip("/")
+            candidates = [
+                os.path.join(self._db_dir, "share", rel_l),
+                os.path.join(self._db_dir, rel_l),
+                rel,
             ]
             path = next((p for p in candidates if os.path.exists(p)), None)
             if not path:

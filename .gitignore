@@ -1,7 +1,12 @@
 # 個人設定・実機データは公開しない
 config.json
+config.seed.json
 midi_map.json
 artwork_cache.json
+youtube_cache.json
 __pycache__/
 *.pyc
 .DS_Store
+*.bak-*
+nowplaying-update-*.zip
+*.muse-github-snapshot-sync.json

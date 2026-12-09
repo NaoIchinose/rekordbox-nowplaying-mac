@@ -15,8 +15,10 @@ Rekordbox 7 NOW PLAYING (macOS版) v1
 - NEXT: オンエアでない方のデッキにロードされている曲を「NEXT」として配信
 依存: 標準ライブラリのみ (MIDIを使う場合のみ mido / python-rtmidi)
 """
+import html
 import json
 import os
+import queue
 import re
 import subprocess
 import sys
@@ -24,16 +26,22 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+VERSION = "1.2.0"
+
 BASE = os.path.dirname(os.path.abspath(__file__))
-CONFIG_PATH = os.path.join(BASE, "config.json")
-MIDI_MAP_PATH = os.path.join(BASE, "midi_map.json")
-MIDI_MAPS_DIR = os.path.join(BASE, "midi_maps")
+# アプリパッケージ版では NP_HOME (データ置き場: config/マップ/キャッシュ) と
+# コード置き場 (BASE) を分ける。未設定なら従来通り BASE と同一。
+DATA = os.environ.get("NP_HOME") or BASE
+CONFIG_PATH = os.path.join(DATA, "config.json")
+MIDI_MAP_PATH = os.path.join(DATA, "midi_map.json")
+MIDI_MAPS_DIR = os.path.join(DATA, "midi_maps")
 
 DEFAULTS = {
     "port": 8765,
-    "poll_seconds": 2.0,
+    "poll_seconds": 1.0,
     "deck_band_ratio": 0.5,
     "relay_url": "",        # 例: https://example.com/push  (空ならpushしない)
     "relay_token": "",      # relay.py と共有する合言葉
@@ -42,6 +50,8 @@ DEFAULTS = {
     "room": "",             # 複数DJで使う場合の部屋名 (半角英数) 例: "nao"。空なら既定の部屋
     "itunes_lookup": True,   # ジャケット未取得時に iTunes Search API で補完する
     "db_metadata": True,     # master.db ハイブリッド補完 (dbmeta.py / pyrekordbox が必要)
+    "fast_fetch": True,      # pyobjc直接読み (axfetch.py) を優先し、失敗時は osascript に自動フォールバック
+    "youtube_lookup": True,  # 再生曲の YouTube URL を解決して VJ 表示に載せる
 }
 
 def load_config():
@@ -79,7 +89,7 @@ tell application "System Events"
 		if bestWin is missing value then return "NOWIN"
 		set winPos to position of bestWin
 		set winSize to size of bestWin
-		set out to "WIN\t" & (item 1 of winPos) & "\t" & (item 2 of winPos) & "\t" & (item 1 of winSize) & "\t" & (item 2 of winSize)
+		set outLines to {"WIN\t" & (item 1 of winPos) & "\t" & (item 2 of winPos) & "\t" & (item 1 of winSize) & "\t" & (item 2 of winSize)}
 		-- デッキ要素はすべて group 2 の直接の子 (実機プローブで確認)。
 		-- 要素を1つずつ読むと1回約0.5〜0.9秒かかるが、一括指定子なら一瞬で返る。
 		try
@@ -98,10 +108,26 @@ tell application "System Events"
 				set v to item i of vals
 				if class of v is string and v is not "" and v is not "有効" and v is not "無効" then
 					set p to item i of poss
-					set out to out & linefeed & "AXStaticText\t" & v & "\t" & (item 1 of p) & "\t" & (item 2 of p)
+					set end of outLines to "AXStaticText\t" & v & "\t" & (item 1 of p) & "\t" & (item 2 of p)
 				end if
 			end try
 		end repeat
+		-- BPM等の表示は状態により text field として出ることがあるため、そちらも読む
+		-- (元ツールが踏んだ「表示形式が変わってBPMだけ消える」問題への備え)
+		try
+			set fvals to value of every text field of g2
+			set fposs to position of every text field of g2
+			repeat with i from 1 to count of fvals
+				try
+					set v to item i of fvals
+					if class of v is string and v is not "" and v is not "有効" and v is not "無効" then
+						set p to item i of fposs
+						set end of outLines to "AXTextField\t" & v & "\t" & (item 1 of p) & "\t" & (item 2 of p)
+					end if
+				end try
+			end repeat
+		end try
+		if (count of vals) < 5 then
 		try
 			set tvals to value of every text area of g2
 			set tposs to position of every text area of g2
@@ -110,11 +136,15 @@ tell application "System Events"
 					set v to item i of tvals
 					if class of v is string and v is not "" then
 						set p to item i of tposs
-						set out to out & linefeed & "AXTextArea\t" & v & "\t" & (item 1 of p) & "\t" & (item 2 of p)
+						set end of outLines to "AXTextArea\t" & v & "\t" & (item 1 of p) & "\t" & (item 2 of p)
 					end if
 				end try
 			end repeat
 		end try
+		end if
+		set AppleScript's text item delimiters to linefeed
+		set out to outLines as string
+		set AppleScript's text item delimiters to ""
 		return out
 	end tell
 end tell
@@ -172,6 +202,7 @@ state = {
 state_lock = threading.Lock()
 _prev_times = {1: set(), 2: set()}
 _time_playing = {1: False, 2: False}
+_anchor = {}             # deck -> (sample_ts, position_sec, playing, duration_sec) 位置内挿用
 _time_known = {1: False, 2: False}
 _last_good = {}          # deck -> (deck_info, timestamp) 部分的に欠けた取得の保持用
 _enrich = {}             # (title, artist) -> {"work":..., "artwork":...}  # 時間表示を2回連続で読めたか（読めたときは時間判定を優先）
@@ -179,10 +210,8 @@ _midi_playing = {1: None, 2: None}   # MIDIのPLAYボタンで得た状態 (None
 _faders = {"ch1": None, "ch2": None, "cross": None}
 
 
-def fetch_elements():
-    p = subprocess.run(["osascript", "-e", FETCH_SCRIPT],
-                       capture_output=True, text=True, timeout=30)
-    out = (p.stdout or "").strip()
+def _parse_fetch_output(out):
+    out = (out or "").strip()
     if not out or out == "NORUN":
         return None, "rekordbox-not-running"
     if out == "NOWIN":
@@ -210,6 +239,122 @@ def fetch_elements():
     if win is None:
         return None, "parse-error"
     return (win, items), None
+
+
+def _fetch_via_osascript():
+    p = subprocess.run(["osascript", "-e", FETCH_SCRIPT],
+                       capture_output=True, text=True, timeout=30)
+    return _parse_fetch_output(p.stdout)
+
+
+_ax_ok = {"checked": False, "ok": False}
+_AX_SENTINEL = "__NP_END__"
+_ax_daemon = {"proc": None, "queue": None, "lock": threading.Lock()}
+
+
+def _ax_daemon_stop():
+    proc = _ax_daemon["proc"]
+    _ax_daemon["proc"] = None
+    _ax_daemon["queue"] = None
+    if proc is not None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+
+def _ax_daemon_start():
+    """axfetch.py --serve を常駐起動する。
+
+    取得のたびに新しい Python プロセスを起こすと、インタプリタと pyobjc の
+    起動コスト (実機では数百ms級) を毎回払うことになる。常駐化でそれを消す。
+    """
+    _ax_daemon_stop()
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, os.path.join(BASE, "axfetch.py"), "--serve"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            text=True, bufsize=1)
+    except Exception:
+        return False
+    q = queue.Queue()
+
+    def _reader():
+        try:
+            for line in proc.stdout:
+                q.put(line.rstrip("\n"))
+        except Exception:
+            pass
+        q.put(None)  # EOF
+
+    threading.Thread(target=_reader, daemon=True).start()
+    _ax_daemon["proc"] = proc
+    _ax_daemon["queue"] = q
+    return True
+
+
+def _fetch_via_ax():
+    """axfetch.py (pyobjc で AX API を直接叩く高速読み) で取得する。
+
+    利用可否は初回に --probe で確認し、以降は常駐プロセスに問い合わせる。
+    取得が不調なら None を返して呼び出し側が osascript にフォールバックする。
+    """
+    if not _ax_ok["checked"]:
+        _ax_ok["checked"] = True
+        try:
+            p = subprocess.run(
+                [sys.executable, os.path.join(BASE, "axfetch.py"), "--probe"],
+                capture_output=True, text=True, timeout=10)
+            _ax_ok["ok"] = (p.returncode == 0 and "AXOK" in (p.stdout or ""))
+        except Exception:
+            _ax_ok["ok"] = False
+        print("[fetch] 高速読み取り (axfetch): "
+              + ("有効" if _ax_ok["ok"] else "利用不可のため osascript を使用"))
+    if not _ax_ok["ok"]:
+        return None
+    with _ax_daemon["lock"]:
+        proc = _ax_daemon["proc"]
+        if proc is None or proc.poll() is not None:
+            if not _ax_daemon_start():
+                return None
+            proc = _ax_daemon["proc"]
+        q = _ax_daemon["queue"]
+        try:
+            proc.stdin.write("FETCH\n")
+            proc.stdin.flush()
+        except Exception:
+            _ax_daemon_stop()
+            return None
+        lines = []
+        deadline = time.time() + 8
+        while True:
+            remain = deadline - time.time()
+            if remain <= 0:
+                _ax_daemon_stop()
+                return None
+            try:
+                item = q.get(timeout=remain)
+            except queue.Empty:
+                _ax_daemon_stop()
+                return None
+            if item is None:  # 常駐プロセスが落ちた
+                _ax_daemon_stop()
+                return None
+            if item == _AX_SENTINEL:
+                break
+            lines.append(item)
+    got, err = _parse_fetch_output("\n".join(lines))
+    if err or got is None or len(got[1]) < 5:
+        return None
+    return got, None
+
+
+def fetch_elements():
+    if CFG.get("fast_fetch", True):
+        got = _fetch_via_ax()
+        if got is not None:
+            return got
+    return _fetch_via_osascript()
 
 
 def parse_decks(win, items):
@@ -324,13 +469,52 @@ def compute_on_air(decks):
     if on_air in (1, 2):
         other = 2 if on_air == 1 else 1
         if decks.get(other) and decks[other]["title"]:
-            nxt = {"deck": other, **{k: decks[other].get(k) for k in ("title", "artist", "bpm", "duration_sec", "work", "artwork", "artwork_data", "album")}}
+            nxt = {"deck": other, **{k: decks[other].get(k) for k in ("title", "artist", "bpm", "duration_sec", "work", "artwork", "artwork_data", "album", "youtube_url", "youtube_amv_url")}}
     return on_air, nxt
+
+
+_prev_read = {}   # deck -> {"ts","pos","bpm","title","rejects"} 妥当性チェック用
+
+
+def _sanitize_deck(d, info, now_ts):
+    """画面読みの位置・BPM の異常値を弾く。
+
+    再生中の位置は単調に増え、進み方は実時間の 1.3 倍を超えない。
+    BPM は DB の原曲 BPM に対してピッチ可変域 (±12%) の内側にある。
+    条件を外れた読みは前回値を保持する。ただし2回連続で外れた場合は
+    シーク/キュー等の正当なジャンプとして新しい値を基準にし直す。
+    """
+    prev = _prev_read.get(d)
+    title = info.get("title")
+    pos = info.get("position_sec")
+    bpm = info.get("bpm")
+    bad = False
+    if prev and title and title == prev.get("title"):
+        if pos is not None and prev.get("pos") is not None:
+            dt = max(0.0, now_ts - prev["ts"])
+            if pos < prev["pos"] - 1.5 or pos > prev["pos"] + dt * 1.3 + 3.0:
+                bad = True
+        db_bpm = info.get("db_bpm")
+        if bpm and db_bpm and not (db_bpm * 0.88 <= bpm <= db_bpm * 1.12):
+            bad = True
+    if bad and prev and prev.get("rejects", 0) < 1:
+        if prev.get("pos") is not None:
+            info["position_sec"] = prev["pos"]
+            dur = info.get("duration_sec")
+            if dur:
+                info["progress"] = round(prev["pos"] / dur, 4)
+        if prev.get("bpm") is not None:
+            info["bpm"] = prev["bpm"]
+        prev["rejects"] = prev.get("rejects", 0) + 1
+        return
+    _prev_read[d] = {"ts": now_ts, "pos": pos, "bpm": bpm,
+                     "title": title, "rejects": 0}
 
 
 def poll_loop():
     last_fetch_log = 0.0
     while True:
+        interval = float(CFG["poll_seconds"])
         try:
             t0 = time.time()
             got, err = fetch_elements()
@@ -360,11 +544,20 @@ def poll_loop():
                     enr = _enrich.get(_key(decks[d]["title"], decks[d]["artist"])) or {}
                     decks[d]["work"] = enr.get("work")
                     decks[d]["artwork"] = enr.get("artwork")
-                    for k in ("album", "comment", "waveform", "cues", "artwork_data"):
+                    for k in ("album", "comment", "waveform", "cues", "artwork_data", "youtube_url", "youtube_amv_url"):
                         if enr.get(k) is not None:
                             decks[d][k] = enr[k]
                     if not decks[d].get("duration_sec") and enr.get("db_length"):
                         decks[d]["duration_sec"] = enr["db_length"]
+                    if enr.get("db_bpm"):
+                        decks[d]["db_bpm"] = enr["db_bpm"]
+                    # DBスナップ: 照合できた曲は DB の正確な表記に寄せる
+                    if enr.get("db_title"):
+                        decks[d]["title"] = enr["db_title"]
+                        if enr.get("db_artist"):
+                            decks[d]["artist"] = enr["db_artist"]
+                for d in (1, 2):
+                    _sanitize_deck(d, decks[d], now_ts)
                 for d in (1, 2):
                     cur = set(decks[d]["times"])
                     _time_known[d] = bool(cur and _prev_times[d])
@@ -378,6 +571,13 @@ def poll_loop():
                     state["next"] = nxt
                     state["faders"] = dict(_faders)
                     state["updated_at"] = time.time()
+                for d in (1, 2):
+                    _anchor[d] = (now_ts, decks[d].get("position_sec"),
+                                  bool(decks[d].get("playing", _time_playing[d])),
+                                  decks[d].get("duration_sec"))
+                # 再生中は画面読み取りを密にして、切り替わりの検知遅延を縮める
+                if any(_time_playing.values()):
+                    interval = 0.15
         except subprocess.TimeoutExpired:
             with state_lock:
                 state["status"] = "fetch-timeout"
@@ -388,7 +588,7 @@ def poll_loop():
         except Exception as e:
             with state_lock:
                 state["status"] = f"error:{e}"
-        time.sleep(float(CFG["poll_seconds"]))
+        time.sleep(interval)
 
 
 # ---------- 楽曲メタデータ補完 (作品名・ジャケット) ----------
@@ -403,13 +603,16 @@ def _key(title, artist):
 
 _catalog = {}
 _itunes_cache = {}
+_youtube_cache = {}
+_YT_CACHE_PATH = os.path.join(DATA, "youtube_cache.json")
 _dbmeta = None
-_CACHE_PATH = os.path.join(BASE, "artwork_cache.json")
+_CACHE_PATH = os.path.join(DATA, "artwork_cache.json")
 
 
 def _load_enrich_sources():
+    _load_youtube_cache()
     import csv
-    path = os.path.join(BASE, "catalog.csv")
+    path = os.path.join(DATA, "catalog.csv")
     if os.path.exists(path):
         try:
             with open(path, encoding="utf-8-sig", newline="") as f:
@@ -428,6 +631,52 @@ def _load_enrich_sources():
                     _itunes_cache[(t, a)] = v
         except Exception:
             pass
+
+
+def _load_youtube_cache():
+    if os.path.exists(_YT_CACHE_PATH):
+        try:
+            with open(_YT_CACHE_PATH, encoding="utf-8") as f:
+                for k, v in json.load(f).items():
+                    t, a = k.split(chr(9), 1)
+                    _youtube_cache[(t, a)] = v
+        except Exception:
+            pass
+
+
+def _save_youtube_cache():
+    try:
+        with open(_YT_CACHE_PATH, "w", encoding="utf-8") as f:
+            json.dump({chr(9).join(kk): vv for kk, vv in _youtube_cache.items()},
+                      f, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+def _youtube_lookup(title, artist):
+    """再生曲の MV / AMV の YouTube URL を解決する (yt_resolve 使用)。
+
+    曲名が Remix 表記で崩れている場合は原曲に復元してから引く。
+    YouTube に到達できなければ None (未確定として次回セッションで再試行)。
+    MV が特定できなかった場合は検索結果ページの URL を入れる。
+    """
+    try:
+        import yt_resolve
+        v = yt_resolve.resolve_videos(title, artist)
+    except Exception:
+        return None
+    if v is None:
+        return None
+    out = {}
+    if v.get("youtube_url"):
+        out["youtube_url"] = v["youtube_url"]
+    else:
+        q = urllib.parse.urlencode(
+            {"search_query": f"{artist or ''} {title}".strip()})
+        out["youtube_url"] = "https://www.youtube.com/results?" + q
+    if v.get("youtube_amv_url"):
+        out["youtube_amv_url"] = v["youtube_amv_url"]
+    return out
 
 
 def _itunes_lookup(title, artist):
@@ -479,6 +728,9 @@ def enrich_loop():
                         entry["album"] = s.get("album")
                         entry["comment"] = s.get("comment")
                         entry["db_length"] = s.get("length")
+                        entry["db_title"] = s.get("title")
+                        entry["db_artist"] = s.get("artist")
+                        entry["db_bpm"] = s.get("bpm")
                         try:
                             entry.update(_dbmeta.payload(s))
                         except Exception:
@@ -498,6 +750,18 @@ def enrich_loop():
                                           f, ensure_ascii=False)
                         except Exception:
                             pass
+                if CFG.get("youtube_lookup", True):
+                    if k in _youtube_cache:
+                        entry.update(_youtube_cache[k])
+                    else:
+                        try:
+                            got = _youtube_lookup(title, artist)
+                        except Exception:
+                            got = None  # 通信失敗は未確定 (次回セッションで再試行)
+                        if got is not None:
+                            entry.update(got)
+                            _youtube_cache[k] = got
+                            _save_youtube_cache()
                 _enrich[k] = entry
         except Exception:
             pass
@@ -622,22 +886,70 @@ def midi_loop():
         time.sleep(3)
 
 
+def ticker_loop():
+    """読み取りの合間に、再生中デッキの位置を実時間で進める (位置表示の内挿)。
+    画面読み取りは再生中でも1秒以上かかるため、その間も位置と pos_at を
+    0.25秒ごとに進め、表示側の遅延をほぼゼロに保つ。実値は次の読み取りで補正される。"""
+    while True:
+        time.sleep(0.25)
+        now = time.time()
+        with state_lock:
+            decks = state.get("decks") or {}
+            for d in (1, 2):
+                a = _anchor.get(d)
+                dk = decks.get(d) or decks.get(str(d))
+                if not a or not dk:
+                    continue
+                ts, pos, playing, dur = a
+                if not playing or pos is None:
+                    continue
+                np_ = pos + (now - ts)
+                if dur:
+                    np_ = min(np_, dur)
+                dk["position_sec"] = round(np_, 1)
+                dk["pos_at"] = now
+
+
 # ---------- オンライン中継 (push) ----------
 
 def push_loop():
-    url = CFG.get("relay_url") or ""
-    if not url:
-        return
-    room = (CFG.get("room") or "").strip()
-    if room:
-        # DJごとの部屋分け: relay_url に ?room=<dj名> を付けて送る
-        url += ("&" if "?" in url else "?") + "room=" + urllib.parse.quote(room)
+    # relay_url / relay_token は設定ページから実行中に変更できるため、
+    # ループのたびに CFG を読み直す (未設定の間は待機し、設定されたら送り始める)
     last_log = 0.0
     last_sig = None
+    last_event = None
+    last_push = 0.0
+
+    def _event_sig(snapshot):
+        # 曲・オンエア・再生状態・フェーダーが変わったら即pushするための署名
+        decks = snapshot.get("decks") or {}
+        parts = tuple(((decks.get(str(d)) or {}).get("title"),
+                       (decks.get(str(d)) or {}).get("playing")) for d in (1, 2))
+        fad = snapshot.get("faders") or {}
+        fr = tuple(None if fad.get(k) is None else int(round(fad[k]))
+                   for k in ("ch1", "ch2", "cross"))
+        # オンエアデッキの位置 (0.5秒粒度) も署名に入れ、内挿の進みに連動して送る
+        oa = snapshot.get("on_air")
+        odeck = decks.get(str(oa)) or {}
+        pos_sig = round((odeck.get("position_sec") or 0) * 2) if oa else None
+        return (parts, snapshot.get("on_air"),
+                (snapshot.get("next") or {}).get("title"), fr,
+                snapshot.get("midi_connected"), snapshot.get("status"), pos_sig)
+
     while True:
+        base_url = CFG.get("relay_url") or ""
+        if not base_url:
+            time.sleep(1.0)
+            continue
         try:
             with state_lock:
                 snapshot = json.loads(json.dumps(state, ensure_ascii=False))
+            ev = _event_sig(snapshot)
+            now = time.time()
+            # 変化があれば即送信。それ以外は push_seconds 間隔の定期送信 (位置の更新用)
+            if ev == last_event and now - last_push < float(CFG["push_seconds"]):
+                time.sleep(0.2)
+                continue
             decks = snapshot.get("decks") or {}
             sig = tuple((decks.get(str(d)) or {}).get("title") for d in (1, 2)) + \
                 ((snapshot.get("next") or {}).get("title"),)
@@ -651,6 +963,11 @@ def push_loop():
             else:
                 last_sig = sig
             payload = json.dumps(snapshot, ensure_ascii=False).encode("utf-8")
+            # 部屋 (DJ名) は /setup から実行中に変更できるため、送信ごとに組み立てる
+            url = base_url
+            room = current_room()
+            if room:
+                url += ("&" if "?" in url else "?") + "room=" + urllib.parse.quote(room)
             req = urllib.request.Request(
                 url, data=payload, method="POST",
                 headers={"Content-Type": "application/json",
@@ -660,12 +977,248 @@ def push_loop():
                                        "AppleWebKit/537.36 (KHTML, like Gecko) "
                                        "Chrome/126.0 Safari/537.36"})
             urllib.request.urlopen(req, timeout=5).read()
+            last_event = ev
+            last_push = time.time()
         except Exception as e:
             # 失敗を握り潰さない (本番で無音障害にならないよう、間引いて表示する)
             if time.time() - last_log > 20:
                 print(f"[push] 送信失敗: {e} (config.json の relay_token を確認してください)")
                 last_log = time.time()
-        time.sleep(float(CFG["push_seconds"]))
+        time.sleep(0.2)
+
+
+# ---------- 部屋 (DJ名) の実行時設定 ----------
+
+_dyn_room = {"room": (CFG.get("room") or "").strip()}
+ROOM_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
+
+
+def current_room():
+    return _dyn_room["room"]
+
+
+def set_room(name):
+    """DJ名 (部屋名) を検証して即時反映し、config.json にも保存する。
+
+    部屋は中継側に事前登録が要らない (最初の push で自動的に立つ) ので、
+    ここで名前を変えるだけで次の送信から新しい部屋に届く。
+    空文字は既定の部屋 (main) に戻す。検証NGなら None を返す。
+    """
+    name = (name or "").strip()
+    if name and not ROOM_NAME_RE.match(name):
+        return None
+    _dyn_room["room"] = name
+    CFG["room"] = name
+    try:
+        data = {}
+        if os.path.exists(CONFIG_PATH):
+            with open(CONFIG_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+        data["room"] = name
+        with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"[setup] config.json 保存失敗: {e}", file=sys.stderr)
+    print(f"[setup] 部屋 (DJ名) を '{name or 'main'}' に設定しました")
+    return name
+
+
+def display_url():
+    """VJ に渡す表示ページの URL (今の部屋付き)。"""
+    base = CFG.get("relay_url") or ""
+    if base.endswith("/push"):
+        base = base[:-len("/push")]
+    base = base.rstrip("/")
+    if not base:
+        return ""
+    room = current_room()
+    if room:
+        return base + "/?room=" + urllib.parse.quote(room)
+    return base + "/"
+
+
+def _save_config(updates):
+    """config.json に updates をマージ保存し、実行中 CFG にも反映する。"""
+    data = {}
+    if os.path.exists(CONFIG_PATH):
+        try:
+            with open(CONFIG_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+        except Exception:
+            data = {}
+    data.update(updates)
+    with open(CONFIG_PATH, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+    CFG.update(updates)
+
+
+def apply_settings(params):
+    """設定フォームの内容を検証して保存する。(成否, メッセージ) を返す。"""
+    def one(name):
+        v = params.get(name)
+        return v[0] if v else None
+
+    updates = {}
+    for name, lo, hi in (("push_seconds", 0.2, 10.0), ("poll_seconds", 0.2, 10.0)):
+        raw = one(name)
+        if raw:
+            try:
+                val = float(raw)
+            except ValueError:
+                return False, "間隔は数値で入力してください"
+            updates[name] = min(hi, max(lo, val))
+    raw = one("port")
+    if raw:
+        try:
+            pnum = int(raw)
+        except ValueError:
+            return False, "ポートは数値で入力してください"
+        if not (1024 <= pnum <= 65535):
+            return False, "ポートは 1024〜65535 で入力してください"
+        updates["port"] = pnum
+    url = (one("relay_url") or "").strip()
+    if url and not url.startswith(("https://", "http://")):
+        return False, "中継URLは https:// で始まるURLを入力してください"
+    updates["relay_url"] = url
+    token = one("relay_token")
+    if token:  # 空欄なら現在のトークンを維持する
+        updates["relay_token"] = token.strip()
+    hint = one("midi_port_hint")
+    if hint is not None:
+        updates["midi_port_hint"] = hint.strip()
+    for name in ("fast_fetch", "db_metadata", "itunes_lookup", "youtube_lookup"):
+        updates[name] = one(name) is not None
+    _save_config(updates)
+    if "fast_fetch" in updates:
+        # 切り替えたら次の取得で再プローブし、常駐プロセスも作り直す
+        _ax_ok["checked"] = False
+        _ax_daemon_stop()
+    room = one("room")
+    if room is not None and set_room(room) is None:
+        return False, "DJ名に使えるのは半角英数字と - _ だけです（32文字まで）"
+    return True, "設定を保存しました"
+
+
+_SETTINGS_HTML = """<!DOCTYPE html>
+<html lang="ja"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NOW PLAYING 設定</title>
+<style>
+  body { font-family: "Hiragino Kaku Gothic ProN", "Yu Gothic", sans-serif;
+         background:#0b0b12; color:#fff; margin:0; padding:32px 18px; }
+  .card { max-width:560px; margin:0 auto; background:rgba(255,255,255,.06);
+          border:1px solid rgba(255,255,255,.15); border-radius:16px; padding:24px; }
+  h1 { font-size:17px; letter-spacing:.18em; margin:0 0 6px; }
+  h2 { font-size:13px; letter-spacing:.12em; color:#ffb86b; margin:26px 0 8px; }
+  p, label { font-size:13px; color:rgba(255,255,255,.75); line-height:1.8; }
+  .msg { color:#ffb86b; font-weight:700; }
+  table { width:100%; border-collapse:collapse; font-size:13.5px; }
+  td { padding:5px 4px; border-bottom:1px solid rgba(255,255,255,.08); }
+  td.k { color:rgba(255,255,255,.6); width:38%; }
+  input[type=text], input[type=password], input[type=number] {
+          width:100%; box-sizing:border-box; font-size:15px; padding:10px 12px;
+          border-radius:10px; border:1px solid rgba(255,255,255,.3);
+          background:rgba(0,0,0,.35); color:#fff; margin:4px 0 12px; }
+  .chk { display:block; margin:6px 0; font-size:14px; color:#fff; }
+  .chk input { transform:scale(1.25); margin-right:8px; }
+  .note { font-size:11.5px; color:rgba(255,255,255,.5); }
+  button { font:inherit; font-weight:700; font-size:15px; cursor:pointer;
+          color:#0b0b12; background:linear-gradient(90deg,#ffb86b,#ff8c42);
+          border:none; border-radius:999px; padding:12px 22px; width:100%; margin-top:18px; }
+  .url { word-break:break-all; background:rgba(0,0,0,.35); border-radius:10px;
+         padding:11px 12px; font-size:13.5px; margin-top:8px; }
+  a { color:#8fd3ff; }
+</style></head><body>
+<div class="card">
+  <h1>NOW PLAYING 設定</h1>
+  __MSG__
+  <h2>状態</h2>
+  <table>
+    <tr><td class="k">バージョン</td><td>__VERSION__</td></tr>
+    <tr><td class="k">動作状態</td><td>__STATUS__</td></tr>
+    <tr><td class="k">高速読み取り (axfetch)</td><td>__AX__</td></tr>
+    <tr><td class="k">MIDI</td><td>__MIDI__</td></tr>
+    <tr><td class="k">オンエア中</td><td>__ONAIR__</td></tr>
+    <tr><td class="k">オンライン中継</td><td>__RELAY__</td></tr>
+  </table>
+  <p style="margin-top:14px;">VJ・PAに渡す表示URL（この部屋専用）:</p>
+  <div class="url"><a href="__URL__">__URL__</a></div>
+  <p class="note">表示ページの「AUTO」にしておくと、再生中のDJの部屋へ自動で切り替わります。</p>
+
+  <form method="post" action="/setup">
+  <h2>DJ名（部屋分け）</h2>
+  <p>DJ名を入れると、その名前の部屋が自動で立ちます（事前登録は不要です）。
+     使えるのは半角英数字と <b>-</b> <b>_</b> だけ、32文字までです。</p>
+  <input type="text" name="room" value="__ROOM__" placeholder="例: nao" autocomplete="off">
+
+  <h2>オンライン中継</h2>
+  <label>中継URL（/push まで）</label>
+  <input type="text" name="relay_url" value="__RELAY_URL__" placeholder="https://…/push" autocomplete="off">
+  <label>中継トークン（変更する場合のみ入力。空欄なら今のまま）</label>
+  <input type="password" name="relay_token" value="" autocomplete="off">
+  <label>送信間隔（秒）</label>
+  <input type="number" name="push_seconds" value="__PUSH_SEC__" step="0.1" min="0.2" max="10">
+
+  <h2>読み取り・補完</h2>
+  <label>画面の読み取り間隔（秒）</label>
+  <input type="number" name="poll_seconds" value="__POLL_SEC__" step="0.1" min="0.2" max="10">
+  <label class="chk"><input type="checkbox" name="fast_fetch"__CK_FAST__>高速読み取り (axfetch) を使う</label>
+  <label class="chk"><input type="checkbox" name="db_metadata"__CK_DB__>RekordboxのDBで曲情報を補完する <span class="note">※再起動で反映</span></label>
+  <label class="chk"><input type="checkbox" name="itunes_lookup"__CK_ITUNES__>ジャケットを iTunes で補完する</label>
+  <label class="chk"><input type="checkbox" name="youtube_lookup"__CK_YT__>YouTube の MV / AMV を探す</label>
+
+  <h2>その他</h2>
+  <label>MIDIの機種名の目印</label>
+  <input type="text" name="midi_port_hint" value="__MIDI_HINT__" autocomplete="off">
+  <label>ローカルサーバーのポート <span class="note">※再起動で反映</span></label>
+  <input type="number" name="port" value="__PORT__" min="1024" max="65535">
+  <button type="submit">設定を保存する</button>
+  </form>
+</div>
+</body></html>"""
+
+
+def settings_page(msg=""):
+    with state_lock:
+        st = dict(state)
+    if not _ax_ok["checked"]:
+        ax_label = "未確認（次の画面取得で判定します）"
+    elif _ax_ok["ok"]:
+        ax_label = "有効（高速）"
+    else:
+        ax_label = "無効（osascript で動作中）"
+    decks = st.get("decks") or {}
+    oa = st.get("on_air")
+    cur = decks.get(oa) or {}
+    onair_label = "なし"
+    if oa in (1, 2) and cur.get("title"):
+        onair_label = f"Deck {oa}: {cur['title']}"
+    relay_url = CFG.get("relay_url") or ""
+    relay_label = ("送信中: " + relay_url) if relay_url else "未設定（ローカルのみ）"
+
+    def ck(name):
+        return " checked" if CFG.get(name, True) else ""
+
+    page = _SETTINGS_HTML
+    page = page.replace("__MSG__", f'<p class="msg">{html.escape(msg)}</p>' if msg else "")
+    page = page.replace("__VERSION__", VERSION)
+    page = page.replace("__STATUS__", html.escape(str(st.get("status") or "-")))
+    page = page.replace("__AX__", ax_label)
+    page = page.replace("__MIDI__", "接続中" if st.get("midi_connected") else "未接続")
+    page = page.replace("__ONAIR__", html.escape(onair_label))
+    page = page.replace("__RELAY__", html.escape(relay_label))
+    page = page.replace("__URL__", html.escape(display_url()))
+    page = page.replace("__ROOM__", html.escape(current_room()))
+    page = page.replace("__RELAY_URL__", html.escape(relay_url))
+    page = page.replace("__PUSH_SEC__", str(CFG.get("push_seconds", 1.0)))
+    page = page.replace("__POLL_SEC__", str(CFG.get("poll_seconds", 1.0)))
+    page = page.replace("__CK_FAST__", ck("fast_fetch"))
+    page = page.replace("__CK_DB__", ck("db_metadata"))
+    page = page.replace("__CK_ITUNES__", ck("itunes_lookup"))
+    page = page.replace("__CK_YT__", ck("youtube_lookup"))
+    page = page.replace("__MIDI_HINT__", html.escape(str(CFG.get("midi_port_hint", ""))))
+    page = page.replace("__PORT__", str(CFG.get("port", 8765)))
+    return page
 
 
 # ---------- HTTP ----------
@@ -684,7 +1237,9 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        if self.path.startswith("/api"):
+        if self.path.startswith("/setup") or self.path.startswith("/settings"):
+            self._send(200, settings_page(), "text/html; charset=utf-8")
+        elif self.path.startswith("/api"):
             with state_lock:
                 payload = json.dumps(state, ensure_ascii=False)
             self._send(200, payload, "application/json; charset=utf-8")
@@ -697,15 +1252,36 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, "not found", "text/plain; charset=utf-8")
 
+    def do_POST(self):
+        if self.path.startswith("/setup") or self.path.startswith("/settings"):
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            body = self.rfile.read(length).decode("utf-8") if length > 0 else ""
+            params = urllib.parse.parse_qs(body)
+            ok, msg = apply_settings(params)
+            self._send(200 if ok else 400, settings_page(msg),
+                       "text/html; charset=utf-8")
+        else:
+            self._send(404, "not found", "text/plain; charset=utf-8")
+
 
 def main():
     threading.Thread(target=poll_loop, daemon=True).start()
+    threading.Thread(target=ticker_loop, daemon=True).start()
     threading.Thread(target=midi_loop, daemon=True).start()
     threading.Thread(target=enrich_loop, daemon=True).start()
     threading.Thread(target=push_loop, daemon=True).start()
     port = int(CFG["port"])
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    print(f"NOW PLAYING server: http://localhost:{port}/")
+    print(f"NOW PLAYING v{VERSION} server: http://localhost:{port}/")
+    print(f"設定ページ: http://localhost:{port}/setup  部屋: {current_room() or 'main'}")
+    if os.environ.get("NP_APP") or not current_room():
+        # アプリ版では起動のたびに設定ページを開く (状態確認もここでできる)。
+        # ターミナル起動時は DJ名が未設定の初回だけ開く
+        threading.Timer(1.0, lambda: webbrowser.open(
+            f"http://localhost:{port}/setup")).start()
     if CFG.get("relay_url"):
         print(f"オンライン中継: {CFG['relay_url']} へ push 中")
     print("停止: Ctrl+C")

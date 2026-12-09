@@ -1,0 +1,30 @@
+{
+  "cc": {
+    "ch1": {
+      "channel": 1,
+      "cc": 19,
+      "cc_lsb": 51
+    },
+    "ch2": {
+      "channel": 2,
+      "cc": 19,
+      "cc_lsb": 51
+    },
+    "cross": {
+      "channel": 7,
+      "cc": 31,
+      "cc_lsb": 63
+    }
+  },
+  "note": {
+    "play1": {
+      "channel": 1,
+      "note": 11
+    },
+    "play2": {
+      "channel": 2,
+      "note": 11
+    }
+  },
+  "port": "DDJ-FLX4"
+}
