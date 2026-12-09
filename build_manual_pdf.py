@@ -62,7 +62,7 @@ S = {
 def header_band():
     t = Table([
         [Paragraph("NOW PLAYING かんたんマニュアル", S["title"])],
-        [Paragraph("インストールと使い方 ／ バージョン 1.2.0", S["subtitle"])],
+        [Paragraph("インストールと使い方 ／ バージョン 1.3.0", S["subtitle"])],
         [Paragraph("むずかしい操作はありません。このマニュアルの順番に進めるだけで大丈夫です。",
                    st("band", fontSize=10, leading=14, textColor=WHITE))],
     ], colWidths=[170 * mm])
@@ -131,7 +131,7 @@ def footer(canvas, doc):
     canvas.saveState()
     canvas.setFont("NotoJP", 8)
     canvas.setFillColor(GRAY)
-    canvas.drawString(20 * mm, 12 * mm, "NOW PLAYING かんたんマニュアル v1.2.0")
+    canvas.drawString(20 * mm, 12 * mm, "NOW PLAYING かんたんマニュアル v1.3.0")
     canvas.drawRightString(190 * mm, 12 * mm, f"{doc.page} ページ")
     canvas.restoreState()
 
@@ -260,7 +260,7 @@ def build():
     E += h2("7. 困ったときは")
     E += info_table([
         ("曲名が表示されない", "Rekordboxが起動しているか／「4.（1）」の許可がオンになっているか／アプリを起動し直す"),
-        ("BPMだけ表示されない", "アプリが古い版のことがあります。「8. 新しい版への更新」で最新版に入れ替えてください（1.2.0で直っています）"),
+        ("BPMだけ表示されない", "アプリが古い版のことがあります。「8. 新しい版への更新」で最新版に入れ替えてください（v1.2.0以降で直っています）"),
         ("表示が遅い・カクカクする", "設定ページの「高速読み取り (axfetch)」が「有効」になっているか確認。有効でない場合は「4.（1）」の許可を確認して、アプリを起動し直してください"),
         ("MIDIが「未接続」のまま", "コントローラーの電源とUSBケーブルを確認して、アプリを起動し直す"),
         ("オンラインで表示が見えない", "DJ名が他の人と被っていないか／表示URLの部屋名（DJ名）が合っているか／中継URLとトークンを変更していないか／インターネットにつながっているか"),
@@ -269,6 +269,16 @@ def build():
     ], widths=(38 * mm, 132 * mm))
 
     E += h2("8. 新しい版への更新")
+    E.append(Paragraph(
+        "ふだんの更新は、設定ページからボタン1つでできます。", S["body"]))
+    E += steps([
+        "設定ページの「状態」にある<b>「更新」</b>の欄を見ます（起動時に自動で確認しています）",
+        "「新しいバージョンがあります」と出ていたら、<b>「今すぐ更新する」</b>ボタンを押します",
+        "ダウンロードと入れ替えが自動で進み、アプリが再起動したら完了です",
+    ])
+    E.append(Paragraph(
+        "大きな変更のある版だけは自動更新できず、「手動インストールが必要です」と表示されます。"
+        "その場合だけ、次の手順で入れ替えてください。", S["body"]))
     E += steps([
         "いまのアプリを止めます（「9. 止め方」）",
         "新しいZIPを展開して、出てきたアプリを<b>同じ場所に上書き</b>します",
@@ -290,7 +300,7 @@ def build():
     ])
     E.append(Spacer(1, 10))
     E.append(Paragraph(
-        "NOW PLAYING v1.2.0 ／ DJ Na0<br/>"
+        "NOW PLAYING v1.3.0 ／ DJ Na0<br/>"
         "ソースコード: https://github.com/NaoIchinose/rekordbox-nowplaying-mac",
         S["small"]))
 

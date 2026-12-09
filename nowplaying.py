@@ -29,7 +29,7 @@ import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 # アプリパッケージ版では NP_HOME (データ置き場: config/マップ/キャッシュ) と
@@ -1135,6 +1135,7 @@ _SETTINGS_HTML = """<!DOCTYPE html>
   <h2>状態</h2>
   <table>
     <tr><td class="k">バージョン</td><td>__VERSION__</td></tr>
+    <tr><td class="k">更新</td><td>__UPDATE__</td></tr>
     <tr><td class="k">動作状態</td><td>__STATUS__</td></tr>
     <tr><td class="k">高速読み取り (axfetch)</td><td>__AX__</td></tr>
     <tr><td class="k">MIDI</td><td>__MIDI__</td></tr>
@@ -1178,6 +1179,50 @@ _SETTINGS_HTML = """<!DOCTYPE html>
 </body></html>"""
 
 
+_update_busy = {"busy": False}
+
+
+def _update_check_bg(force=False):
+    def run():
+        try:
+            import updater
+            updater.check(VERSION, force=force)
+        except Exception:
+            pass
+    threading.Thread(target=run, daemon=True).start()
+
+
+def _update_cell():
+    try:
+        import updater
+    except Exception:
+        return "利用できません"
+    info = updater.cached_info()
+    if info is None:
+        _update_check_bg()
+        return "確認中…（少し待ってから開き直してください）"
+    if info.get("error"):
+        cell = "確認できませんでした（オフラインの可能性）"
+    elif info.get("available") and info.get("full_install_required"):
+        cell = (f"新しいバージョン {html.escape(str(info.get('version')))} があります。"
+                "この版は手動インストールが必要です。"
+                + html.escape(info.get("notes") or ""))
+    elif info.get("available"):
+        cell = (f"新しいバージョン <b>{html.escape(str(info.get('version')))}</b> があります"
+                + (f"<br>{html.escape(info['notes'])}" if info.get("notes") else "")
+                + '<form method="post" action="/apply-update">'
+                  '<button type="submit" style="width:auto;padding:8px 18px;'
+                  'margin-top:8px;font-size:13.5px;">'
+                  "今すぐ更新する（自動で再起動します）</button></form>")
+        return cell
+    else:
+        cell = "最新です"
+    cell += ('<form method="post" action="/check-update">'
+             '<button type="submit" style="width:auto;padding:6px 14px;'
+             'margin-top:8px;font-size:12.5px;">更新を確認する</button></form>')
+    return cell
+
+
 def settings_page(msg=""):
     with state_lock:
         st = dict(state)
@@ -1202,6 +1247,7 @@ def settings_page(msg=""):
     page = _SETTINGS_HTML
     page = page.replace("__MSG__", f'<p class="msg">{html.escape(msg)}</p>' if msg else "")
     page = page.replace("__VERSION__", VERSION)
+    page = page.replace("__UPDATE__", _update_cell())
     page = page.replace("__STATUS__", html.escape(str(st.get("status") or "-")))
     page = page.replace("__AX__", ax_label)
     page = page.replace("__MIDI__", "接続中" if st.get("midi_connected") else "未接続")
@@ -1252,8 +1298,47 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._send(404, "not found", "text/plain; charset=utf-8")
 
+    def _apply_update(self):
+        try:
+            import updater
+        except Exception:
+            self._send(400, settings_page("更新機能が読み込めませんでした"),
+                       "text/html; charset=utf-8")
+            return
+        if not updater.bundle_path():
+            self._send(400, settings_page("自動更新はアプリ版でのみ使えます"),
+                       "text/html; charset=utf-8")
+            return
+        info = updater.check(VERSION, force=True)
+        if (not info.get("available") or info.get("full_install_required")
+                or not info.get("delta_url")):
+            self._send(400, settings_page("適用できる更新がありません"),
+                       "text/html; charset=utf-8")
+            return
+        try:
+            updater.apply_update(info)
+        except Exception as e:
+            self._send(500, settings_page(f"更新に失敗しました: {e}"),
+                       "text/html; charset=utf-8")
+            return
+        self._send(200, settings_page(
+            f"v{info['version']} に更新しました。再起動します…"),
+            "text/html; charset=utf-8")
+        if updater.schedule_restart():
+            threading.Timer(1.2, lambda: os._exit(0)).start()
+
     def do_POST(self):
-        if self.path.startswith("/setup") or self.path.startswith("/settings"):
+        if self.path.startswith("/check-update"):
+            try:
+                import updater
+                updater.check(VERSION, force=True)
+                msg = "更新の確認をしました"
+            except Exception:
+                msg = "更新の確認に失敗しました"
+            self._send(200, settings_page(msg), "text/html; charset=utf-8")
+        elif self.path.startswith("/apply-update"):
+            self._apply_update()
+        elif self.path.startswith("/setup") or self.path.startswith("/settings"):
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
@@ -1273,6 +1358,8 @@ def main():
     threading.Thread(target=midi_loop, daemon=True).start()
     threading.Thread(target=enrich_loop, daemon=True).start()
     threading.Thread(target=push_loop, daemon=True).start()
+    threading.Thread(target=lambda: (time.sleep(5), _update_check_bg()),
+                     daemon=True).start()
     port = int(CFG["port"])
     srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(f"NOW PLAYING v{VERSION} server: http://localhost:{port}/")

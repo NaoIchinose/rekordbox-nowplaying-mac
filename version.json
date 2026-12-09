@@ -1,0 +1,7 @@
+{
+  "version": "1.3.0",
+  "notes": "自動更新に対応しました。この版だけは手動で入れ替えてください。次からは設定ページのボタン1つで更新できます。",
+  "delta_url": null,
+  "sha256": null,
+  "full_install_required": false
+}
