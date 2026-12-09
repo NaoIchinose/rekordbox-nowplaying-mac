@@ -29,7 +29,7 @@ import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.3.0"
+VERSION = "1.3.1"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 # アプリパッケージ版では NP_HOME (データ置き場: config/マップ/キャッシュ) と
@@ -513,6 +513,8 @@ def _sanitize_deck(d, info, now_ts):
 
 def poll_loop():
     last_fetch_log = 0.0
+    rb_seen = False        # このセッションで Rekordbox の起動を確認したか
+    rb_gone_since = None   # 起動確認後に Rekordbox が消えた時刻
     while True:
         interval = float(CFG["poll_seconds"])
         try:
@@ -526,6 +528,23 @@ def poll_loop():
                 with state_lock:
                     state["status"] = err
                     state["updated_at"] = time.time()
+                # Rekordbox を一度見た後に終了したら、60秒後にアプリも終了する
+                # (アプリを先に起動しただけの状態では終了しない)
+                if err == "rekordbox-not-running" and rb_seen:
+                    if rb_gone_since is None:
+                        rb_gone_since = time.time()
+                        print("[auto-exit] Rekordbox の終了を検知しました。"
+                              "60秒後にアプリを終了します")
+                    elif time.time() - rb_gone_since >= 60:
+                        print("[auto-exit] Rekordbox が終了しているため、"
+                              "アプリを終了します")
+                        try:
+                            _ax_daemon_stop()
+                        except Exception:
+                            pass
+                        os._exit(0)
+                elif err != "rekordbox-not-running":
+                    rb_gone_since = None
             else:
                 win, items = got
                 decks = parse_decks(win, items)
@@ -564,6 +583,8 @@ def poll_loop():
                     _time_playing[d] = bool(_time_known[d] and cur != _prev_times[d])
                     _prev_times[d] = cur
                 on_air, nxt = compute_on_air(decks)
+                rb_seen = True
+                rb_gone_since = None
                 with state_lock:
                     state["status"] = "ok"
                     state["decks"] = decks
