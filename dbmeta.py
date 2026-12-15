@@ -7,6 +7,7 @@ Rekordbox の master.db (SQLCipher) と ANLZ 解析ファイルから、
 画面読みで得た曲名・アーティストをキーに以下を引く:
 - アルバム名 / 正確な長さ / キー (DB上の値)
 - 波形データ (ANLZ の PWV4 カラープレビュー優先、無ければ PWV2/PWV3)
+- カラー波形 (ANLZ の PWV5 詳細。無ければ PWV4 の色) とビートグリッド (PQTZ)
 - キュー位置 (ホットキュー・メモリーキューの InMsec)
 - ジャケット画像 (share/artwork 内の実ファイル。大きければ sips で縮小)
 
@@ -225,6 +226,8 @@ class DbMeta:
             return cached
         out = {
             "waveform": self._waveform(summary),
+            "wave_color": self._wave_color(summary),
+            "grid": self._grid(summary),
             "cues": self._cues(summary, cues),
             "artwork_data": self._artwork_data(summary),
         }
@@ -275,6 +278,101 @@ class DbMeta:
                     for i in range(WAVE_POINTS)]
         except Exception as e:
             print(f"[dbmeta] 波形取得失敗 ({summary.get('title')}): {e}",
+                  file=sys.stderr)
+            return None
+
+    @staticmethod
+    def _downsample_color(heights, colors, points=WAVE_POINTS):
+        """高さ (0..1) と RGB (各 0..1) の列を points 点へ間引く。
+        区間内では一番高いバーを採用し、その色を残す (ピークと色を潰さない)。
+        戻り値は [[高さ0..31, R, G, B], ...] (RGB は 0..255)。"""
+        n = len(heights)
+        if not n:
+            return None
+        out = []
+        for i in range(points):
+            lo = int(i * n / points)
+            hi = max(lo + 1, int((i + 1) * n / points))
+            j = max(range(lo, min(hi, n)), key=lambda k: heights[k])
+            h = max(0.0, min(1.0, float(heights[j])))
+            rgb = []
+            for c in colors[j]:
+                v = max(0.0, min(1.0, float(c)))
+                # 暗い色は表示で潰れるので少し持ち上げる (色相は変えない)
+                rgb.append(int(round(255 * min(1.0, v * 1.15 + 0.04))))
+            out.append([int(round(h * 31))] + rgb)
+        return out
+
+    def _wave_color(self, summary):
+        """カラー波形。PWV5 (詳細) 優先、無ければ PWV4 (プレビュー) の色。
+        どちらも無ければ None (表示側は従来の単色波形にフォールバック)。"""
+        try:
+            from pyrekordbox.anlz import AnlzFile, get_anlz_paths
+            d = self._anlz_dir(summary)
+            if not d:
+                return None
+            paths = get_anlz_paths(d)
+            if paths.get("EXT"):
+                anlz = AnlzFile.parse_file(paths["EXT"])
+                if "PWV5" in anlz:
+                    heights, colors = anlz.get("PWV5")
+                    # pyrekordbox の色は R:0..14 / G:0..7 / B:0..7 のスケール
+                    norm_colors = [(float(r) / 14.0, float(g) / 7.0,
+                                    float(b) / 7.0) for r, g, b in colors]
+                    return self._downsample_color(
+                        [float(h) for h in heights], norm_colors)
+                if "PWV4" in anlz:
+                    heights, col_color, _col_blue = anlz.get("PWV4")
+                    hs = [max(int(f), int(b)) / 127.0 for f, b in heights]
+                    norm_colors = []
+                    for front, _back in col_color:
+                        norm_colors.append(tuple(
+                            max(0.0, min(1.0, float(c) / 127.0))
+                            for c in front))
+                    return self._downsample_color(hs, norm_colors)
+            return None
+        except Exception as e:
+            print(f"[dbmeta] カラー波形取得失敗 ({summary.get('title')}): {e}",
+                  file=sys.stderr)
+            return None
+
+    def _grid(self, summary):
+        """ビートグリッド (PQTZ)。位置精密化のグリッドスナップと
+        ビートフェーズ表示に使う要約だけを返す:
+        {bpm: 中央値, first_beat: 最初の小節頭(秒), downbeats: [小節頭...],
+         constant: BPMがほぼ一定か}。取れなければ None。"""
+        try:
+            from pyrekordbox.anlz import AnlzFile, get_anlz_paths
+            d = self._anlz_dir(summary)
+            if not d:
+                return None
+            paths = get_anlz_paths(d)
+            for key in ("EXT", "DAT"):
+                if not paths.get(key):
+                    continue
+                anlz = AnlzFile.parse_file(paths[key])
+                if "PQTZ" not in anlz:
+                    continue
+                beats, bpms, times = anlz.get("PQTZ")
+                if len(times) < 8:
+                    return None
+                bpm_list = sorted(float(b) for b in bpms if b)
+                if not bpm_list:
+                    return None
+                bpm_med = bpm_list[len(bpm_list) // 2]
+                downbeats = [round(float(tm), 3)
+                             for bt, tm in zip(beats, times) if int(bt) == 1]
+                if not downbeats:
+                    downbeats = [round(float(times[0]), 3)]
+                return {
+                    "bpm": round(bpm_med, 2),
+                    "first_beat": downbeats[0],
+                    "downbeats": downbeats[:256],
+                    "constant": (bpm_list[-1] - bpm_list[0]) < 0.5,
+                }
+            return None
+        except Exception as e:
+            print(f"[dbmeta] グリッド取得失敗 ({summary.get('title')}): {e}",
                   file=sys.stderr)
             return None
 
