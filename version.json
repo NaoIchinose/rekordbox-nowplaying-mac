@@ -1,1 +1,7 @@
-{"delta_url":"https://drive.google.com/uc?export=download&id=1aDDgY4HFtAy__R3LSQsa5ho1EJaMQD3F","full_install_required":false,"notes":"設定ページに表示Testタブを追加（DJしなくても疑似データで通常/Beat Link Trigger風/OBS透明/YouTube自動MVの表示確認ができます）。あわせてB2B/F2F対応、4Deck対応、再生位置の精密化、PWV5カラー波形を含みます。","sha256":"09c47cc1a9236d1144b46eb09e199dc6aac69d079fcd40cecf775f92eb455d72","version":"1.5.1"}
+{
+  "version": "1.5.2",
+  "notes": "アプリアイコンをクリックしたら確実に起動するようになりました（既に起動中なら設定ページを開き、応答しない旧プロセスが残っていたら自動で終了して起動し直します）。あわせて表示Testタブ、B2B/F2F対応、4Deck対応、再生位置の精密化、PWV5カラー波形を含みます。",
+  "delta_url": "https://drive.google.com/uc?export=download&id=1ZApQluCgyaM1eaOSbV-dSvoOYpnFEAXL",
+  "sha256": "a94ab2020bd701abf3706611e6f84f9d7a9184788d080bcbc8a2a22fe60f6c0a",
+  "full_install_required": false
+}

@@ -15,11 +15,14 @@ Rekordbox 7 NOW PLAYING (macOS版) v1
 - NEXT: オンエアでない方のデッキにロードされている曲を「NEXT」として配信
 依存: 標準ライブラリのみ (MIDIを使う場合のみ mido / python-rtmidi)
 """
+import atexit
+import errno
 import html
 import json
 import os
 import queue
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -29,7 +32,7 @@ import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.5.1"
+VERSION = "1.5.2"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 # アプリパッケージ版では NP_HOME (データ置き場: config/マップ/キャッシュ) と
@@ -2058,7 +2061,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def do_GET(self):
-        if self.path.startswith("/switch-dj"):
+        if self.path.startswith("/health"):
+            self._send(200, json.dumps(
+                {"app": "rekordbox-nowplaying", "version": VERSION,
+                 "pid": os.getpid(), "started_at": _STARTED_AT}),
+                "application/json; charset=utf-8")
+        elif self.path.startswith("/switch-dj"):
             cur, switched = switch_dj()
             msg = (f"現在のDJを {cur} に切り替えました" if switched
                    else "B2B相手のDJ名が未設定のため切り替えできません")
@@ -2166,7 +2174,195 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, "not found", "text/plain; charset=utf-8")
 
 
+
+# ---------------------------------------------------------------------------
+# 起動の確実化 (v1.5.2)
+# - アイコンクリックで二重起動した場合は、既存が正常なら設定ページを
+#   ブラウザで開いて自分は終了する (単一起動)。
+# - ポートを掴んだまま応答しない旧プロセス (ハング/ゾンビ) は自動で
+#   kill してから起動し直す。「キルしてから起動」を内蔵した形。
+# - アプリ版では NSApplication の再オープンイベント (Dock/アイコン再クリック)
+#   を受けて設定ページを開く。macOS が二重起動させない場合でも効く。
+# - NP_FORCE_RESTART=1 で起動すると、正常な既存プロセスも kill して入れ替える。
+# ---------------------------------------------------------------------------
+_STARTED_AT = time.time()
+_PID_PATH = os.path.join(DATA, "nowplaying.pid")
+
+
+def _probe_existing(port):
+    """既存サーバーが NOW PLAYING として正常応答するか確認する。
+
+    戻り値: dict (正常) / None (応答なし・別物)。旧バージョンには
+    /health が無いので /api の形でも判定する。"""
+    for path in ("/health", "/api"):
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                headers={"User-Agent": "RekordboxNowPlaying-Probe"})
+            with urllib.request.urlopen(req, timeout=1.5) as r:
+                body = json.loads(r.read().decode("utf-8", "replace"))
+        except Exception:
+            continue
+        if isinstance(body, dict) and (
+                body.get("app") == "rekordbox-nowplaying"
+                or ("decks" in body and "on_air" in body)):
+            return body
+    return None
+
+
+def _our_pids(port):
+    """ポートを掴んでいる / PIDファイルに残る自プロセスの PID 一覧。
+
+    他人のプロセスは絶対に殺さないよう、コマンドラインに
+    nowplaying.py か RekordboxNowPlaying を含むものだけを対象にする。"""
+    pids = set()
+    try:
+        out = subprocess.run(
+            ["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            capture_output=True, text=True, timeout=5).stdout
+        pids.update(int(x) for x in out.split() if x.strip().isdigit())
+    except Exception:
+        pass
+    try:
+        with open(_PID_PATH, encoding="utf-8") as f:
+            pids.add(int(f.read().strip()))
+    except Exception:
+        pass
+    ours = []
+    for pid in pids:
+        if pid == os.getpid() or pid <= 1:
+            continue
+        try:
+            cmd = subprocess.run(["ps", "-p", str(pid), "-o", "command="],
+                                 capture_output=True, text=True,
+                                 timeout=5).stdout
+        except Exception:
+            continue
+        if "nowplaying.py" in cmd or "RekordboxNowPlaying" in cmd:
+            ours.append(pid)
+    return ours
+
+
+def _kill_stale(port):
+    """応答しない旧 NOW PLAYING プロセスを終了させる。kill した PID を返す。"""
+    killed = []
+    for pid in _our_pids(port):
+        for sig, wait in ((signal.SIGTERM, 3.0), (signal.SIGKILL, 2.0)):
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                break
+            deadline = time.time() + wait
+            while time.time() < deadline:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                continue
+            break
+        killed.append(pid)
+    return killed
+
+
+def _bind_server(port):
+    """HTTPサーバーを bind する。既存が正常なら None を返す (単一起動)。
+
+    ポート使用中だが応答しない場合は旧プロセスを kill して再試行する。"""
+    force = os.environ.get("NP_FORCE_RESTART") == "1"
+    for attempt in range(6):
+        try:
+            return ThreadingHTTPServer(("127.0.0.1", port), Handler)
+        except OSError as e:
+            if e.errno != errno.EADDRINUSE:
+                raise
+        existing = _probe_existing(port)
+        if existing and not force:
+            print(f"既に起動しています (v{existing.get('version', '?')})。"
+                  "設定ページを開きます。")
+            webbrowser.open(f"http://localhost:{port}/setup")
+            return None
+        killed = _kill_stale(port)
+        if killed:
+            print(f"応答しない旧プロセスを終了しました: {killed}")
+        elif existing and force:
+            print("[warn] 既存プロセスを終了できませんでした", file=sys.stderr)
+            return None
+        time.sleep(0.5)
+    print(f"[error] ポート {port} が解放されません。"
+          "ターミナルで次を実行してください: pkill -f nowplaying.py",
+          file=sys.stderr)
+    return None
+
+
+def _write_pid_file():
+    try:
+        with open(_PID_PATH, "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+
+        def _cleanup():
+            try:
+                with open(_PID_PATH, encoding="utf-8") as f:
+                    if int(f.read().strip()) == os.getpid():
+                        os.remove(_PID_PATH)
+            except Exception:
+                pass
+        atexit.register(_cleanup)
+    except Exception:
+        pass
+
+
+def _serve(srv, port):
+    """サーバーを回す。アプリ版では再オープンイベントも受ける。"""
+    in_bundle = ".app/Contents/" in os.path.abspath(sys.executable) \
+        or bool(os.environ.get("NP_HOME"))
+    if in_bundle and sys.platform == "darwin":
+        try:
+            import AppKit
+
+            class _ReopenDelegate(AppKit.NSObject):
+                def applicationShouldHandleReopen_hasVisibleWindows_(
+                        self, app, flag):
+                    webbrowser.open(f"http://localhost:{port}/setup")
+                    return True
+
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            app = AppKit.NSApplication.sharedApplication()
+            delegate = _ReopenDelegate.alloc().init()
+            app.setDelegate_(delegate)
+            # Dock に起動中表示を出し、再クリックで reopen を受ける
+            app.setActivationPolicy_(
+                AppKit.NSApplicationActivationPolicyRegular)
+            app.run()
+            return
+        except Exception as e:
+            print(f"[warn] 再オープン処理を有効化できません: {e}",
+                  file=sys.stderr)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
 def main():
+    port = int(CFG["port"])
+    srv = _bind_server(port)
+    if srv is None:
+        return  # 既存が正常 (設定ページ表示済み) か、起動不能
+    _write_pid_file()
+    def _on_sigterm(signum, frame):
+        try:
+            os.remove(_PID_PATH)
+        except Exception:
+            pass
+        os._exit(0)
+    try:
+        signal.signal(signal.SIGTERM, _on_sigterm)
+    except Exception:
+        pass
     threading.Thread(target=poll_loop, daemon=True).start()
     threading.Thread(target=ticker_loop, daemon=True).start()
     threading.Thread(target=midi_loop, daemon=True).start()
@@ -2174,8 +2370,6 @@ def main():
     threading.Thread(target=push_loop, daemon=True).start()
     threading.Thread(target=lambda: (time.sleep(5), _update_check_bg()),
                      daemon=True).start()
-    port = int(CFG["port"])
-    srv = ThreadingHTTPServer(("127.0.0.1", port), Handler)
     print(f"NOW PLAYING v{VERSION} server: http://localhost:{port}/")
     print(f"設定ページ: http://localhost:{port}/setup  部屋: {current_room() or 'main'}")
     if os.environ.get("NP_APP") or not current_room():
@@ -2186,10 +2380,7 @@ def main():
     if CFG.get("relay_url"):
         print(f"オンライン中継: {CFG['relay_url']} へ push 中")
     print("停止: Ctrl+C")
-    try:
-        srv.serve_forever()
-    except KeyboardInterrupt:
-        pass
+    _serve(srv, port)
 
 
 if __name__ == "__main__":
