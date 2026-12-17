@@ -445,8 +445,10 @@
       renderRooms();
     } catch (e) { /* 次回に再試行 */ }
   }
-  setInterval(refreshRooms, 5000);
   let lastNow = '', lastNext = '';
+  /* ポーリング節約 (2026-12-17): ライブ中は従来通り400ms、待機中は間隔を伸ばし、
+     タブ非表示時は止める。429/通信エラー時は指数バックオフ (上限30秒)。 */
+  let pollMode = 'standby', pollBackoff = 0, tickBusy = false;
   let posBase = null, posAt = 0, durSec = null, isPlaying = false, posRate = 1;
   let waveData = null, waveCues = null, waveKey = '', waveColor = null;
   const artCache = {};
@@ -832,14 +834,19 @@
   }
 
   async function tick() {
+    if (tickBusy) return;
+    tickBusy = true;
     try {
       const r = await fetch('/api' + roomQuery(), { cache: 'no-store' });
+      if (!r.ok) throw new Error('http ' + r.status);
       const s = await r.json();
+      pollBackoff = 0;
       el('conn').textContent = '接続OK';
       renderVs(s);
       if (beatlink) renderBeatlink(s);
       const deck = s.on_air ? (s.decks || {})[s.on_air] : null;
       const live = s.status === 'ok' && deck && deck.title;
+      pollMode = live ? (deck.playing !== false ? 'playing' : 'live') : 'standby';
       const badge = el('liveBadge');
       if (live) {
         badge.classList.remove('off');
@@ -937,12 +944,30 @@
         mixer.classList.remove('show');
       }
     } catch (e) {
+      pollBackoff = Math.min(30000, pollBackoff ? pollBackoff * 2 : 2000);
       el('conn').textContent = '接続エラー（再試行中）';
+    } finally {
+      tickBusy = false;
     }
   }
-  setInterval(tick, 400);
-  refreshRooms();
-  tick();
+  function nextTickDelay() {
+    if (document.hidden) return 5000;
+    if (pollBackoff) return pollBackoff;
+    return pollMode === 'playing' ? 400 : pollMode === 'live' ? 1000 : 3000;
+  }
+  async function tickLoop() {
+    if (!document.hidden) await tick();
+    setTimeout(tickLoop, nextTickDelay());
+  }
+  async function roomsLoop() {
+    if (!document.hidden) await refreshRooms();
+    setTimeout(roomsLoop, document.hidden ? 5000 : 15000);
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) { tick(); refreshRooms(); }
+  });
+  roomsLoop();
+  tickLoop();
 </script>
 </body>
 </html>

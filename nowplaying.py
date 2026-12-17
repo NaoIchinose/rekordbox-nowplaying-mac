@@ -32,7 +32,7 @@ import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.5.2"
+VERSION = "1.5.3"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 # アプリパッケージ版では NP_HOME (データ置き場: config/マップ/キャッシュ) と
@@ -1192,6 +1192,7 @@ def push_loop():
     last_sig = None
     last_event = None
     last_push = 0.0
+    fail_backoff = 0.0  # 送信失敗時の待機秒数 (429時に叩き続けない)
 
     def _event_sig(snapshot):
         # 曲・オンエア・再生状態・フェーダーが変わったら即pushするための署名
@@ -1201,14 +1202,21 @@ def push_loop():
         fad = snapshot.get("faders") or {}
         fr = tuple(None if fad.get(k) is None else int(round(fad[k]))
                    for k in ("ch1", "ch2", "ch3", "ch4", "cross"))
-        # オンエアデッキの位置 (0.5秒粒度) も署名に入れ、内挿の進みに連動して送る
-        oa = snapshot.get("on_air")
-        odeck = decks.get(str(oa)) or {}
-        pos_sig = round((odeck.get("position_sec") or 0) * 2) if oa else None
         return (parts, snapshot.get("on_air"), snapshot.get("current_dj"),
                 snapshot.get("source_id"),
                 (snapshot.get("next") or {}).get("title"), fr,
-                snapshot.get("midi_connected"), snapshot.get("status"), pos_sig)
+                snapshot.get("midi_connected"), snapshot.get("status"))
+
+    def _heartbeat(snapshot):
+        # 変化がない間の定期送信間隔。再生中は位置更新のため push_seconds、
+        # 停止中は5秒、Rekordbox未起動など非ライブは30秒まで落とす。
+        # (2026-12-17: 常時1秒pushで放置24時間=86,400回となり無料枠を圧迫した)
+        if snapshot.get("status") != "ok":
+            return 30.0
+        decks = snapshot.get("decks") or {}
+        if any((d or {}).get("playing") for d in decks.values()):
+            return float(CFG["push_seconds"])
+        return 5.0
 
     while True:
         base_url = CFG.get("relay_url") or ""
@@ -1221,8 +1229,9 @@ def push_loop():
                 snapshot.update(identity_fields())
             ev = _event_sig(snapshot)
             now = time.time()
-            # 変化があれば即送信。それ以外は push_seconds 間隔の定期送信 (位置の更新用)
-            if ev == last_event and now - last_push < float(CFG["push_seconds"]):
+            # 曲・オンエア・フェーダー等の変化は即送信。それ以外は
+            # 状態に応じたハートビート間隔で定期送信 (位置の更新用)
+            if ev == last_event and now - last_push < _heartbeat(snapshot):
                 time.sleep(0.2)
                 continue
             decks = snapshot.get("decks") or {}
@@ -1254,11 +1263,15 @@ def push_loop():
             urllib.request.urlopen(req, timeout=5).read()
             last_event = ev
             last_push = time.time()
+            fail_backoff = 0.0
         except Exception as e:
             # 失敗を握り潰さない (本番で無音障害にならないよう、間引いて表示する)
+            # 429等の障害時に0.2秒間隔で叩き続けないよう指数バックオフ (上限60秒)
+            fail_backoff = min(60.0, fail_backoff * 2 if fail_backoff else 2.0)
             if time.time() - last_log > 20:
                 print(f"[push] 送信失敗: {e} (config.json の relay_token を確認してください)")
                 last_log = time.time()
+            time.sleep(fail_backoff)
         time.sleep(0.2)
 
 
@@ -1598,7 +1611,7 @@ def _test_clear_room():
 def _test_loop():
     last = time.time()
     while True:
-        time.sleep(0.5)
+        time.sleep(1.0)  # pushは1秒間隔で十分 (リクエスト節約)
         now = time.time()
         with _test_lock:
             if not _test["running"]:

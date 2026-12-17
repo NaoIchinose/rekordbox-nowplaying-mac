@@ -1,7 +1,1 @@
-{
-  "version": "1.5.2",
-  "notes": "アプリアイコンをクリックしたら確実に起動するようになりました（既に起動中なら設定ページを開き、応答しない旧プロセスが残っていたら自動で終了して起動し直します）。あわせて表示Testタブ、B2B/F2F対応、4Deck対応、再生位置の精密化、PWV5カラー波形を含みます。",
-  "delta_url": "https://drive.google.com/uc?export=download&id=1ZApQluCgyaM1eaOSbV-dSvoOYpnFEAXL",
-  "sha256": "a94ab2020bd701abf3706611e6f84f9d7a9184788d080bcbc8a2a22fe60f6c0a",
-  "full_install_required": false
-}
+{"delta_url":"https://drive.google.com/uc?export=download&id=10YkJLRbOxNstSqYFumYbq1jg2aaK3sZH","full_install_required":false,"notes":"Cloudflare無料枠超過対策です。再生していないときの送信間隔を伸ばし（停止中5秒・非ライブ30秒）、送信失敗時は間隔を空けて再試行するようになりました。再生中の表示の速さは今まで通りです。あわせてアイコンクリック確実起動、表示Testタブ、B2B/F2F対応、4Deck対応、再生位置の精密化、PWV5カラー波形を含みます。早めの更新をお願いします。","sha256":"cf2ab8f369b58c62add403e3c72ec6fcda6b28e20f0e01b7d0db8a97dd1dbee5","version":"1.5.3"}
