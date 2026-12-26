@@ -32,7 +32,7 @@ import urllib.request
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-VERSION = "1.5.3"
+VERSION = "1.5.4"
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 # アプリパッケージ版では NP_HOME (データ置き場: config/マップ/キャッシュ) と
@@ -2360,7 +2360,34 @@ def _serve(srv, port):
         pass
 
 
+def _install_app_icon():
+    """同梱の AppIcon.icns (DayDreamALiCEロゴ) をバンドルへ反映する。
+    差分更新は app/ 配下しか届かないため、起動時に Resources へ複写する。"""
+    try:
+        src = os.path.join(BASE, "AppIcon.icns")
+        if not os.path.isfile(src):
+            return
+        contents = os.path.dirname(os.path.dirname(BASE))
+        bundle = os.path.dirname(contents)
+        if not bundle.endswith(".app"):
+            return
+        dst = os.path.join(contents, "Resources", "AppIcon.icns")
+        with open(src, "rb") as f:
+            data = f.read()
+        if os.path.isfile(dst):
+            with open(dst, "rb") as f:
+                if f.read() == data:
+                    return
+        with open(dst, "wb") as f:
+            f.write(data)
+        os.utime(bundle, None)  # Finder/Dock にアイコン再読込を促す
+        print("[icon] AppIcon.icns を DayDreamALiCE ロゴに更新しました")
+    except Exception as e:
+        print(f"[warn] アイコン更新失敗: {e}", file=sys.stderr)
+
+
 def main():
+    _install_app_icon()
     port = int(CFG["port"])
     srv = _bind_server(port)
     if srv is None:
